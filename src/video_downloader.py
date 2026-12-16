@@ -8,12 +8,20 @@ import sys
 import re
 import shutil
 import subprocess
+import threading
+import time
 import yt_dlp
 from typing import List, Dict, Optional, Callable, Any, Tuple
 from pathlib import Path
 from src.config import config
+from src.errors import friendly_error, safe_print
 from src.runtime import binary_path, ydl_options
 from src.urls import detect_url_type
+
+# Metadata extraction is the slowest step of an analysis and the GUI asks for it
+# more than once per URL (playlist probe, thumbnail, formats). A short-lived
+# cache turns those repeats into instant hits without ever serving stale data.
+INFO_CACHE_TTL_SECONDS = 300
 
 def _get_binary_cmd(binary_name: str, custom_location: Optional[str] = None) -> str:
     """Find binary executable (e.g. ffmpeg, ffprobe) in custom_location, local bin, or PATH."""
@@ -47,7 +55,7 @@ def _probe_media(filepath: str, ffmpeg_location: Optional[str] = None) -> Tuple[
         if res_a.returncode == 0 and res_a.stdout.strip():
             acodec = res_a.stdout.strip().lower()
     except Exception as e:
-        print(f"Error probing media with ffprobe: {e}")
+        safe_print(f"Error probing media with ffprobe: {e}")
     return vcodec, pix_fmt, acodec
 
 def _has_faststart(filepath: str) -> bool:
@@ -187,6 +195,35 @@ QUALITY_HEIGHT_REGEX = re.compile(r'(\d+)p?')
 BITRATE_REGEX = re.compile(r'(\d+)')
 
 
+def _parse_timecode(time_str: str) -> int:
+    """Parse 'ss', 'mm:ss' or 'hh:mm:ss' into seconds; 0 when unparseable."""
+    try:
+        parts = str(time_str).strip().split(':')
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+        return int(parts[0])
+    except (TypeError, ValueError):
+        return 0
+
+
+def _download_ranges(trim_range: Dict, fallback_title: str) -> Optional[dict]:
+    """Build the yt-dlp options that cut a clip, or None when the range is empty."""
+    start_sec = _parse_timecode(trim_range.get("start", "0:00"))
+    end_sec = _parse_timecode(trim_range.get("end", "0:00"))
+    if end_sec <= start_sec:
+        return None
+    return {
+        'download_ranges': lambda info_dict, self_ydl=None: [{
+            'start_time': start_sec,
+            'end_time': end_sec,
+            'title': (info_dict or {}).get('title', fallback_title),
+        }],
+        'force_keyframes_at_cuts': True,
+    }
+
+
 class VideoDownloader:
     """Handles video and audio downloads using yt-dlp."""
 
@@ -195,9 +232,12 @@ class VideoDownloader:
         'quiet': True,
         'no_warnings': True,
         'noplaylist': False,
-        'socket_timeout': 5,
         'ignoreerrors': False,
     }
+
+    # Shared across instances: the same URL is analysed by several components.
+    _info_cache: Dict[Tuple[str, Any], Tuple[float, Dict]] = {}
+    _info_cache_lock = threading.Lock()
 
     def __init__(self, progress_callback: Optional[Callable[[Dict], None]] = None):
         """
@@ -210,6 +250,62 @@ class VideoDownloader:
         self._current_info = None
         self.last_downloaded_file: Optional[str] = None
         self.downloaded_files: List[str] = []
+        self.last_error: Optional[str] = None
+
+    @classmethod
+    def clear_info_cache(cls) -> None:
+        with cls._info_cache_lock:
+            cls._info_cache.clear()
+
+    @classmethod
+    def _cache_get(cls, key: Tuple[str, Any]) -> Optional[Dict]:
+        now = time.monotonic()
+        with cls._info_cache_lock:
+            entry = cls._info_cache.get(key)
+            if entry and now - entry[0] < INFO_CACHE_TTL_SECONDS:
+                return entry[1]
+            if entry:
+                cls._info_cache.pop(key, None)
+        return None
+
+    @classmethod
+    def _cache_put(cls, key: Tuple[str, Any], info: Dict) -> None:
+        with cls._info_cache_lock:
+            if len(cls._info_cache) > 64:
+                cls._info_cache.clear()
+            cls._info_cache[key] = (time.monotonic(), info)
+
+    @staticmethod
+    def _retry_options(url: str) -> List[Dict]:
+        """Extra option sets to retry with when the first extraction fails.
+
+        X/Twitter serves tweet data through several APIs and the default one
+        returns nothing for a fair share of posts; the syndication endpoint
+        often still has the media.
+        """
+        if detect_url_type(url) == "twitter":
+            return [{'extractor_args': {'twitter': {'api': ['syndication']}}},
+                    {'extractor_args': {'twitter': {'api': ['legacy']}}}]
+        return []
+
+    def _extract(self, url: str, options: dict) -> Dict:
+        """Run extract_info, retrying with site-specific fallbacks. Raises on failure."""
+        attempts = [options] + [{**options, **extra} for extra in self._retry_options(url)]
+        # The first failure is the one worth reporting: fallback APIs answer with
+        # generic 404s that say nothing about why the primary one refused.
+        first_exception: Optional[BaseException] = None
+        for attempt in attempts:
+            try:
+                with yt_dlp.YoutubeDL(attempt) as ydl:
+                    info = ydl.extract_info(url, download=False)
+                if info:
+                    return info
+                exc: BaseException = yt_dlp.utils.DownloadError(
+                    "No se obtuvo información del contenido")
+            except Exception as error:  # noqa: BLE001 - reported to the caller
+                exc = error
+            first_exception = first_exception or exc
+        raise first_exception if first_exception else yt_dlp.utils.DownloadError("Error desconocido")
 
     def _post_hook(self, filepath: str) -> None:
         """Called by yt-dlp after all post-processing on the final file is complete."""
@@ -262,17 +358,24 @@ class VideoDownloader:
         Returns:
             Dictionary with video information or None if error
         """
+        cached = self._cache_get((url, extract_flat))
+        if cached is not None:
+            self._current_info = cached
+            return cached
+
         ydl_opts = self._get_base_opts()
         ydl_opts['extract_flat'] = extract_flat
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-                self._current_info = info
-                return info
+            info = self._extract(url, ydl_opts)
         except Exception as e:
-            print(f"Error getting video info: {e}")
+            self.last_error = friendly_error(e, detect_url_type(url))
+            safe_print(f"Error getting video info: {e}")
             return None
+        self.last_error = None
+        self._current_info = info
+        self._cache_put((url, extract_flat), info)
+        return info
 
     def get_playlist_info(self, url: str) -> Optional[Dict]:
         """
@@ -288,31 +391,32 @@ class VideoDownloader:
         ydl_opts['extract_flat'] = 'in_playlist'
 
         try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=False)
-
-                # Check if it's a playlist
-                if info.get('_type') == 'playlist' or 'entries' in info:
-                    entries = list(info.get('entries', []))
-                    return {
-                        'is_playlist': True,
-                        'title': info.get('title', 'Playlist'),
-                        'uploader': info.get('uploader', 'Unknown'),
-                        'count': len(entries),
-                        'entries': entries[:10],  # Only first 10 for preview
-                        'url': url
-                    }
-                else:
-                    # Single video
-                    return {
-                        'is_playlist': False,
-                        'title': info.get('title', 'Unknown'),
-                        'uploader': info.get('uploader', 'Unknown'),
-                        'duration': info.get('duration', 0),
-                        'url': url
-                    }
+            info = self._cache_get((url, 'in_playlist'))
+            if info is None:
+                info = self._extract(url, ydl_opts)
+                self._cache_put((url, 'in_playlist'), info)
+            self.last_error = None
+            if info.get('_type') == 'playlist' or 'entries' in info:
+                entries = list(info.get('entries', []))
+                return {
+                    'is_playlist': True,
+                    'title': info.get('title', 'Playlist'),
+                    'uploader': info.get('uploader', 'Unknown'),
+                    'count': len(entries),
+                    'entries': entries[:10],  # Only first 10 for preview
+                    'url': url,
+                }
+            return {
+                'is_playlist': False,
+                'title': info.get('title', 'Unknown'),
+                'uploader': info.get('uploader', 'Unknown'),
+                'duration': info.get('duration', 0),
+                'url': url,
+                'thumbnail': info.get('thumbnail'),
+            }
         except Exception as e:
-            print(f"Error getting playlist info: {e}")
+            self.last_error = friendly_error(e, detect_url_type(url))
+            safe_print(f"Error getting playlist info: {e}")
             return None
 
     def get_single_video_url(self, playlist_url: str) -> Optional[str]:
@@ -347,7 +451,7 @@ class VideoDownloader:
                                 return video_id
                             return f"https://www.youtube.com/watch?v={video_id}"
         except Exception as e:
-            print(f"Error falling back to first playlist video: {e}")
+            safe_print(f"Error falling back to first playlist video: {e}")
         return None
 
     def get_available_formats(self, url: str) -> Dict[str, List[Dict]]:
@@ -420,6 +524,36 @@ class VideoDownloader:
             'uploader': info.get('uploader', 'Unknown')
         }
 
+    def _run_download(self, url: str, ydl_opts: dict,
+                      configure: Callable[[Any], None]) -> bool:
+        """Download with site-specific fallbacks, reporting a usable error message.
+
+        A cancellation must propagate untouched so the GUI can tell it apart
+        from a real failure, and must never trigger the extractor fallbacks.
+        """
+        attempts = [ydl_opts] + [{**ydl_opts, **extra} for extra in self._retry_options(url)]
+        url_type = detect_url_type(url)
+        first_exception: Optional[BaseException] = None
+        for attempt in attempts:
+            try:
+                with yt_dlp.YoutubeDL(attempt) as ydl:
+                    configure(ydl)
+                    result = ydl.download([url])
+                if result == 0 and self.downloaded_files:
+                    self.last_error = None
+                    return True
+                exc: BaseException = yt_dlp.utils.DownloadError(
+                    "La descarga terminó sin producir ningún archivo")
+            except yt_dlp.utils.DownloadCancelled:
+                raise
+            except Exception as e:  # noqa: BLE001 - surfaced to the GUI
+                exc = e
+            first_exception = first_exception or exc
+        self.last_error = friendly_error(first_exception, url_type)
+        if self.progress_callback:
+            self.progress_callback({'status': 'error', 'error': self.last_error})
+        return False
+
     def download_video(self, url: str, output_path: str, quality: str = "1080p",
                      format_type: str = "mp4", is_playlist: bool = False, trim_range: Optional[Dict] = None, no_audio: bool = False) -> bool:
         """Download a single video or full playlist."""
@@ -451,44 +585,23 @@ class VideoDownloader:
             }
 
         if trim_range:
-            def parse_time(time_str):
-                try:
-                    parts = time_str.split(':')
-                    if len(parts) == 2:
-                        return int(parts[0]) * 60 + int(parts[1])
-                    elif len(parts) == 3:
-                        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-                    return int(time_str)
-                except:
-                    return 0
-            start_sec = parse_time(trim_range.get("start", "0:00"))
-            end_sec = parse_time(trim_range.get("end", "0:00"))
-            if end_sec > start_sec:
-                # Direct callback syntax according to modern yt-dlp version specification
-                ydl_opts['download_ranges'] = lambda info_dict, self_ydl=None: [{
-                    'start_time': start_sec,
-                    'end_time': end_sec,
-                    'title': info_dict.get('title', 'video') if info_dict else 'video'
-                }]
-                ydl_opts['force_keyframes_at_cuts'] = True
+            ranges = _download_ranges(trim_range, 'video')
+            if ranges:
+                ydl_opts.update(ranges)
 
         self.last_downloaded_file = None
         self.downloaded_files = []
+        self.last_error = None
 
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.add_post_hook(self._post_hook)
-                local_ffmpeg = ydl_opts.get('ffmpeg_location')
-                if format_type == "mp4":
-                    ydl.add_post_processor(EnsureMP4CompatibilityPP(ydl, local_ffmpeg, no_audio=no_audio))
-                elif no_audio:
-                    ydl.add_post_processor(StripAudioPP(ydl, local_ffmpeg))
-                result = ydl.download([url])
-            return result == 0 and bool(self.downloaded_files)
-        except Exception as e:
-            if self.progress_callback:
-                self.progress_callback({'status': 'error', 'error': str(e)})
-            return False
+        def configure(ydl):
+            ydl.add_post_hook(self._post_hook)
+            local_ffmpeg = ydl_opts.get('ffmpeg_location')
+            if format_type == "mp4":
+                ydl.add_post_processor(EnsureMP4CompatibilityPP(ydl, local_ffmpeg, no_audio=no_audio))
+            elif no_audio:
+                ydl.add_post_processor(StripAudioPP(ydl, local_ffmpeg))
+
+        return self._run_download(url, ydl_opts, configure)
 
     def download_audio(
         self,
@@ -520,38 +633,15 @@ class VideoDownloader:
         })
 
         if trim_range:
-            def parse_time(time_str):
-                try:
-                    parts = time_str.split(':')
-                    if len(parts) == 2:
-                        return int(parts[0]) * 60 + int(parts[1])
-                    elif len(parts) == 3:
-                        return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
-                    return int(time_str)
-                except:
-                    return 0
-            start_sec = parse_time(trim_range.get("start", "0:00"))
-            end_sec = parse_time(trim_range.get("end", "0:00"))
-            if end_sec > start_sec:
-                ydl_opts['download_ranges'] = lambda info_dict, self_ydl=None: [{
-                    'start_time': start_sec,
-                    'end_time': end_sec,
-                    'title': info_dict.get('title', 'audio') if info_dict else 'audio'
-                }]
-                ydl_opts['force_keyframes_at_cuts'] = True
+            ranges = _download_ranges(trim_range, 'audio')
+            if ranges:
+                ydl_opts.update(ranges)
 
         self.last_downloaded_file = None
         self.downloaded_files = []
+        self.last_error = None
 
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.add_post_hook(self._post_hook)
-                result = ydl.download([url])
-            return result == 0 and bool(self.downloaded_files)
-        except Exception as e:
-            if self.progress_callback:
-                self.progress_callback({'status': 'error', 'error': str(e)})
-            return False
+        return self._run_download(url, ydl_opts, lambda ydl: ydl.add_post_hook(self._post_hook))
 
     def search_videos(self, query: str, count: int = 5) -> List[Dict]:
         """Search for videos based on a query."""
@@ -571,12 +661,24 @@ class VideoDownloader:
                     } for e in info['entries']]
                 return []
         except Exception as e:
-            print(f"Error searching videos: {e}")
+            safe_print(f"Error searching videos: {e}")
             return []
 
+    @staticmethod
+    def max_duration_seconds() -> int:
+        """User-configured length cap in seconds; 0 means no limit."""
+        try:
+            minutes = int(config.get("max_duration_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            minutes = 0
+        return max(0, minutes) * 60
+
     def _duration_filter(self, info_dict, *, incomplete):
-        """Skip videos longer than 30 minutes (1800 seconds)."""
+        """Skip content longer than the configured cap (0 = unlimited)."""
+        limit = self.max_duration_seconds()
+        if not limit:
+            return None
         duration = info_dict.get('duration')
-        if duration and duration > 1800:
-            return 'El video es demasiado largo (máximo 30 minutos)'
+        if duration and duration > limit:
+            return f'El contenido es demasiado largo (máximo {limit // 60} minutos)'
         return None

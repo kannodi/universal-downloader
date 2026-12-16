@@ -29,7 +29,12 @@ DEFAULTS = {
     "desktop_destination": False,
     "copy_to_clipboard": False,
     "mute_video": False,
-    "browser_cookies": "none"
+    "browser_cookies": "none",
+    # 0 = sin límite. Antes había un tope fijo de 30 min que rechazaba
+    # silenciosamente cualquier vídeo más largo.
+    "max_duration_minutes": 0,
+    # Fragmentos DASH/HLS descargados en paralelo (1-16).
+    "concurrent_fragments": 4,
 }
 
 class Config:

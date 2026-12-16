@@ -18,7 +18,12 @@ COLORS = {
     "tiktok_pink": "#ff0050",
     "facebook_blue": "#1877f2",
     "gray": "#4b5563",
-    "youtube_red": "#FF0000"
+    "youtube_red": "#FF0000",
+    "instagram_pink": "#e1306c",
+    "reddit_orange": "#ff4500",
+    "twitch_purple": "#9146ff",
+    "vimeo_blue": "#1ab7ea",
+    "soundcloud_orange": "#ff5500"
 }
 
 SITE_COLORS = {
@@ -27,6 +32,12 @@ SITE_COLORS = {
     "twitter": COLORS["twitter_blue"],
     "tiktok": COLORS["tiktok_pink"],
     "facebook": COLORS["facebook_blue"],
+    "instagram": COLORS["instagram_pink"],
+    "reddit": COLORS["reddit_orange"],
+    "twitch": COLORS["twitch_purple"],
+    "vimeo": COLORS["vimeo_blue"],
+    "dailymotion": COLORS["accent"],
+    "soundcloud": COLORS["soundcloud_orange"],
     "search": COLORS["accent"],
     "other": COLORS["accent"]
 }

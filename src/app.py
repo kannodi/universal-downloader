@@ -6,7 +6,9 @@ Modern GUI application using CustomTkinter for downloading media from YouTube, S
 import customtkinter as ctk
 from tkinter import messagebox
 import os
-from typing import Optional
+import queue
+import threading
+from typing import Callable, Optional
 
 try:
     import pygame
@@ -16,6 +18,7 @@ except ImportError:
 
 from src.config import config
 from src.dependency_checker import check_all_dependencies, update_yt_dlp, install_ffmpeg
+from src.runtime import prune_cache, CACHE_DIR
 
 # Component imports
 from src.gui.colors import COLORS, SITE_COLORS
@@ -41,6 +44,14 @@ class DependencyDialog(ctk.CTkToplevel):
         self.grab_set()
         
         self._create_widgets(deps_status)
+
+    def _post(self, callback):
+        """Hand a widget update to the main window's queue (never call after() off-thread)."""
+        parent = self.master
+        if hasattr(parent, "post"):
+            parent.post(lambda: callback() if self.winfo_exists() else None)
+        else:
+            callback()
     
     def _create_widgets(self, deps: dict):
         title = ctk.CTkLabel(
@@ -142,13 +153,12 @@ class DependencyDialog(ctk.CTkToplevel):
         
         def run_update():
             success, msg = update_yt_dlp()
-            self.after(0, lambda: self.status_label.configure(
+            self._post(lambda: self.status_label.configure(
                 text=msg,
                 text_color=COLORS["success"] if success else COLORS["error"]
             ))
-            self.after(0, lambda: self.action_btn.configure(state="normal"))
-            
-        import threading
+            self._post(lambda: self.action_btn.configure(state="normal"))
+
         threading.Thread(target=run_update, daemon=True).start()
 
     def _install_ffmpeg_action(self):
@@ -158,13 +168,12 @@ class DependencyDialog(ctk.CTkToplevel):
         
         def run_install():
             success, msg = install_ffmpeg()
-            self.after(0, lambda: self.status_label.configure(
+            self._post(lambda: self.status_label.configure(
                 text=msg,
                 text_color=COLORS["success"] if success else COLORS["error"]
             ))
-            self.after(0, lambda: self.action_btn.configure(state="normal"))
-            
-        import threading
+            self._post(lambda: self.action_btn.configure(state="normal"))
+
         threading.Thread(target=run_install, daemon=True).start()
 
     def _restart_app(self):
@@ -200,7 +209,15 @@ class UniversalDownloader(ctk.CTk):
         
         ctk.set_appearance_mode("dark")
         ctk.set_default_color_theme("blue")
-        
+
+        # Tkinter is not thread safe: calling after() from a worker thread
+        # registers a Tcl command off the main thread and raises
+        # "main thread is not in main loop". Workers hand callbacks to this
+        # queue instead, and only the main thread ever touches widgets.
+        self._ui_queue: "queue.Queue[Callable[[], None]]" = queue.Queue()
+        self._main_thread_id = threading.get_ident()
+        self._ui_pump_id = None
+
         # Instantiate controller
         self.controller = DownloadController(self)
         
@@ -211,9 +228,38 @@ class UniversalDownloader(ctk.CTk):
                 pass
         
         self._create_widgets()
-        
+
+        self._pump_ui_queue()
         self.after(500, self._check_dependencies)
+        # Stale previews from older sessions would otherwise pile up forever.
+        self.after(1500, self._prune_preview_cache)
         self.protocol("WM_DELETE_WINDOW", self._on_closing)
+
+    def post(self, callback: Callable[[], None]) -> None:
+        """Run callback on the main thread. Safe to call from any thread."""
+        if threading.get_ident() == self._main_thread_id:
+            try:
+                callback()
+            except Exception:
+                pass
+            return
+        self._ui_queue.put(callback)
+
+    def _pump_ui_queue(self) -> None:
+        """Drain callbacks queued by worker threads, on the main thread."""
+        while True:
+            try:
+                callback = self._ui_queue.get_nowait()
+            except queue.Empty:
+                break
+            try:
+                callback()
+            except Exception:
+                pass
+        self._ui_pump_id = self.after(40, self._pump_ui_queue)
+
+    def _prune_preview_cache(self):
+        threading.Thread(target=prune_cache, daemon=True).start()
     
     def _check_dependencies(self):
         deps = check_all_dependencies()
@@ -224,18 +270,24 @@ class UniversalDownloader(ctk.CTk):
 
     def _on_closing(self):
         self.controller.stop_preview()
+        if self._ui_pump_id is not None:
+            try:
+                self.after_cancel(self._ui_pump_id)
+            except Exception:
+                pass
+            self._ui_pump_id = None
         if PYGAME_LOADED:
             try:
                 pygame.mixer.quit()
-            except:
+            except Exception:
                 pass
         try:
-            for cache in [".audio_cache", ".video_cache"]:
-                cache_dir = os.path.join(os.getcwd(), cache)
-                if os.path.exists(cache_dir):
-                    import shutil
-                    shutil.rmtree(cache_dir, ignore_errors=True)
-        except:
+            import shutil
+            shutil.rmtree(CACHE_DIR, ignore_errors=True)
+            # Legacy locations used by older versions, next to the launch dir.
+            for cache in (".audio_cache", ".video_cache"):
+                shutil.rmtree(os.path.join(os.getcwd(), cache), ignore_errors=True)
+        except Exception:
             pass
         self.destroy()
 
@@ -427,12 +479,11 @@ class UniversalDownloader(ctk.CTk):
                     # Create CTkImage
                     ctk_image = ctk.CTkImage(light_image=image, dark_image=image, size=(110, 62))
                     
-                    self.after(0, lambda: self.thumbnail_label.configure(image=ctk_image, text=""))
-            except Exception as e:
+                    self.post(lambda: self.thumbnail_label.configure(image=ctk_image, text=""))
+            except Exception:
                 # Silently fail, just clear label text
-                self.after(0, lambda: self.thumbnail_label.configure(image=None, text=""))
-                
-        import threading
+                self.post(lambda: self.thumbnail_label.configure(image=None, text=""))
+
         threading.Thread(target=load, daemon=True).start()
 
     def _update_spotify_ui(self, formats: dict, track_name: str = None):

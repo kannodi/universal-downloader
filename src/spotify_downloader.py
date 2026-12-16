@@ -10,6 +10,7 @@ import yt_dlp
 from typing import Optional, Callable, Dict, Tuple, List
 from pathlib import Path
 from src.config import config
+from src.errors import friendly_error
 from src.runtime import ydl_options
 from src.urls import detect_url_type
 
@@ -48,6 +49,7 @@ class SpotifyDownloader:
     def __init__(self, progress_callback: Optional[Callable[[Dict], None]] = None):
         self.progress_callback = progress_callback
         self.last_downloaded_file: Optional[str] = None
+        self.last_error: Optional[str] = None
         self._session = requests.Session()
         self._session.headers.update({
             'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
@@ -144,9 +146,10 @@ class SpotifyDownloader:
         if format_type not in self.FORMATS:
             format_type = 'mp3'
 
+        self.last_error = None
         query = search_query or self.get_track_name(url)
         if not query:
-            return False, "No se pudo obtener el nombre de la canción. Ingresa el nombre manualmente."
+            return self._fail("No se pudo obtener el nombre de la canción. Ingresa el nombre manualmente.")
 
         try:
             if self.progress_callback:
@@ -158,7 +161,7 @@ class SpotifyDownloader:
 
             video_info = self._search_youtube(query)
             if not video_info:
-                return False, f"No se encontró '{query}' en YouTube"
+                return self._fail(f"No se encontró '{query}' en YouTube")
 
             video_url = f"https://www.youtube.com/watch?v={video_info.get('id')}"
             video_title = video_info.get('title', query)
@@ -192,7 +195,7 @@ class SpotifyDownloader:
                 ydl.add_post_hook(_post_hook)
                 result = ydl.download([video_url])
             if result != 0 or not self.last_downloaded_file:
-                return False, "No se generó un archivo de audio final."
+                return self._fail("No se generó un archivo de audio final.")
 
             if self.progress_callback:
                 self.progress_callback({
@@ -204,13 +207,18 @@ class SpotifyDownloader:
             return True, f"Descargado: {video_title}"
 
         except Exception as e:
-            error_msg = f"Error: {str(e)}"
+            error_msg = friendly_error(e, "spotify")
             if self.progress_callback:
                 self.progress_callback({
                     'status': 'error',
                     'message': error_msg
                 })
-            return False, error_msg
+            return self._fail(error_msg)
+
+    def _fail(self, message: str) -> Tuple[bool, str]:
+        """Record the reason so the GUI can show it, then report failure."""
+        self.last_error = message
+        return False, message
 
     def _progress_hook(self, d):
         """Handle yt-dlp progress updates."""

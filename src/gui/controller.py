@@ -5,7 +5,10 @@ from typing import Optional, Callable, Dict
 import yt_dlp
 from src.video_downloader import VideoDownloader, detect_url_type
 from src.spotify_downloader import SpotifyDownloader
-from src.runtime import ydl_options
+from src.errors import friendly_error
+from src.runtime import ydl_options, CACHE_DIR
+from src.urls import LOGIN_GATED_SITES, site_label
+from src.config import config
 from src.gui.clipboard_manager import ClipboardManager
 from src.gui.preview_manager import PreviewPlayer, PYGAME_LOADED
 
@@ -29,6 +32,14 @@ class DownloadController:
         self._last_analyzed_url = None
         self._trim_range = None
 
+    @staticmethod
+    def _with_cookie_hint(message: str, url_type: str) -> str:
+        """Append the cookie tip when the site gates content and none are set."""
+        if url_type in LOGIN_GATED_SITES and config.get("browser_cookies", "none") == "none" \
+                and "cookies" not in message.lower():
+            return f"{message} (consejo: elige tu navegador en 🍪 para usar tu sesión de {site_label(url_type)})"
+        return message
+
     def set_trim_range(self, start: str, end: str):
         """Sets the selected trim range to apply during final download."""
         self._trim_range = {"start": start, "end": end}
@@ -50,9 +61,8 @@ class DownloadController:
 
         def run_preview_download():
             try:
-                cache_dir = os.path.join(os.getcwd(), ".video_cache")
-                if not os.path.exists(cache_dir):
-                    os.makedirs(cache_dir)
+                cache_dir = str(CACHE_DIR / "video")
+                os.makedirs(cache_dir, exist_ok=True)
 
                 url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
                 temp_video = os.path.join(cache_dir, f"vid_{url_hash}.mp4")
@@ -77,16 +87,17 @@ class DownloadController:
                             break
 
                 if actual_file:
-                    self.ui.after(0, lambda: self.ui._update_status("Listo para reproducir", "success"))
+                    self.ui.post(lambda: self.ui._update_status("Listo para reproducir", "success"))
                     # Launch pop-up dialog
                     from src.gui.components.video_player_dialog import VideoPreviewDialog
-                    self.ui.after(0, lambda f=actual_file: VideoPreviewDialog(self.ui, f))
+                    self.ui.post(lambda f=actual_file: VideoPreviewDialog(self.ui, f))
                 else:
-                    self.ui.after(0, lambda: self.ui._update_status("Error al descargar vista previa", "error"))
+                    self.ui.post(lambda: self.ui._update_status("Error al descargar vista previa", "error"))
             except Exception as e:
-                self.ui.after(0, lambda error=str(e): self.ui._update_status(f"Error preview: {error}", "error"))
+                detail = friendly_error(e, detect_url_type(url))
+                self.ui.post(lambda error=detail: self.ui._update_status(f"Vista previa: {error}", "error"))
             finally:
-                self.ui.after(0, lambda: self.ui.open_video_btn.configure(state="normal"))
+                self.ui.post(lambda: self.ui.open_video_btn.configure(state="normal"))
 
         threading.Thread(target=run_preview_download, daemon=True).start()
 
@@ -103,24 +114,24 @@ class DownloadController:
         status = progress.get('status', '')
         if status == 'downloading':
             percent = progress.get('percent', 0)
-            self.ui.after(0, lambda: self.ui.progress_bar.set(percent / 100))
-            self.ui.after(0, lambda: self.ui.progress_label.configure(
+            self.ui.post(lambda: self.ui.progress_bar.set(percent / 100))
+            self.ui.post(lambda: self.ui.progress_label.configure(
                 text=f"Descargando... {percent:.1f}%"
             ))
         elif status == 'finished':
-            self.ui.after(0, lambda: self.ui.progress_bar.set(1))
-            self.ui.after(0, lambda: self.ui.progress_label.configure(text="Procesando archivo..."))
+            self.ui.post(lambda: self.ui.progress_bar.set(1))
+            self.ui.post(lambda: self.ui.progress_label.configure(text="Procesando archivo..."))
         elif status == 'error':
             error = progress.get('error', 'Error desconocido')
-            self.ui.after(0, lambda: self.ui._update_status(f"Error: {error}", "error"))
+            self.ui.post(lambda: self.ui._update_status(f"Error: {error}", "error"))
         elif status == 'starting':
-            self.ui.after(0, lambda: self.ui.progress_label.configure(
+            self.ui.post(lambda: self.ui.progress_label.configure(
                 text=progress.get('message', 'Iniciando...')
             ))
 
     def _set_downloading(self, is_downloading: bool):
         self._is_downloading = is_downloading
-        self.ui.after(0, lambda: self.ui.url_frame.set_downloading(is_downloading))
+        self.ui.post(lambda: self.ui.url_frame.set_downloading(is_downloading))
 
     def analyze_url(self):
         url = self.ui.url_frame.get_url()
@@ -155,49 +166,60 @@ class DownloadController:
             try:
                 url_type = detect_url_type(url)
                 if url_type == "invalid":
-                    self.ui.after(0, lambda: self.ui._update_status("URL no válida", "error"))
+                    self.ui.post(lambda: self.ui._update_status("URL no válida", "error"))
                     return
 
-                self.ui.after(0, lambda: self.ui._update_site_theme(url_type))
+                self.ui.post(lambda: self.ui._update_site_theme(url_type))
 
                 if url_type == "spotify":
                     track_name = self.spotify_downloader.get_track_name(url)
                     formats = self.spotify_downloader.get_available_formats()
-                    self.ui.after(0, lambda: self.ui._update_spotify_ui(formats, track_name))
+                    self.ui.post(lambda: self.ui._update_spotify_ui(formats, track_name))
                 elif url_type == "search":
-                    self.ui.after(0, lambda: self.ui._update_status("🔍 Buscando mejores resultados...", "info"))
+                    self.ui.post(lambda: self.ui._update_status("🔍 Buscando mejores resultados...", "info"))
                     results = self.video_downloader.search_videos(url, count=5)
-                    self.ui.after(0, lambda: self.ui.results_frame.display_results(results))
-                    self.ui.after(0, lambda: self.ui.results_frame.pack(fill="x", pady=(0, 10), after=self.ui.url_frame))
+                    self.ui.post(lambda: self.ui.results_frame.display_results(results))
+                    self.ui.post(lambda: self.ui.results_frame.pack(fill="x", pady=(0, 10), after=self.ui.url_frame))
                 else:
                     playlist_info = self.video_downloader.get_playlist_info(url)
-                    if playlist_info:
-                        if playlist_info.get('is_playlist'):
-                            self._playlist_info = playlist_info
-                            self.ui.after(0, lambda: self.ui._show_playlist_options(playlist_info))
-                            single_url = self.video_downloader.get_single_video_url(url)
-                            if single_url:
-                                self._download_url = single_url
-                        else:
-                            title = playlist_info.get('title', 'Video')
-                            uploader = playlist_info.get('uploader', '')
-                            duration = playlist_info.get('duration', 0)
-                            # Get full info metadata for thumbnail if single video
+                    if not playlist_info:
+                        # Extraction failed: say why instead of pretending the
+                        # content is ready and failing later on download.
+                        reason = self.video_downloader.last_error or (
+                            "No se pudo obtener información del contenido")
+                        self._last_analyzed_url = None
+                        self.ui.post(lambda m=self._with_cookie_hint(reason, url_type):
+                                      self.ui._update_status(m, "error"))
+                        return
+
+                    if playlist_info.get('is_playlist'):
+                        self._playlist_info = playlist_info
+                        self.ui.post(lambda: self.ui._show_playlist_options(playlist_info))
+                        single_url = self.video_downloader.get_single_video_url(url)
+                        if single_url:
+                            self._download_url = single_url
+                    else:
+                        title = playlist_info.get('title', 'Video')
+                        uploader = playlist_info.get('uploader', '')
+                        duration = playlist_info.get('duration', 0)
+                        # Reuse the thumbnail from the probe when present; only
+                        # pay for a second extraction when it is missing.
+                        thumb_url = playlist_info.get('thumbnail')
+                        if not thumb_url:
                             video_meta = self.video_downloader.get_video_info(url, extract_flat=True)
                             thumb_url = video_meta.get('thumbnail') if video_meta else None
+                        self._current_formats['duration'] = duration or 0
 
-                            self.ui.after(0, lambda t=title, u=uploader, d=duration, tb=thumb_url: self.ui._update_video_ui_simple(t, u, d, thumbnail_url=tb))
-                    else:
-                         self.ui.after(0, lambda: self.ui._update_video_ui_simple("Contenido detectado", "Listo para descargar"))
+                        self.ui.post(lambda t=title, u=uploader, d=duration, tb=thumb_url: self.ui._update_video_ui_simple(t, u, d, thumbnail_url=tb))
 
-                self.ui.after(0, lambda: self.ui._update_status("Análisis completado", "success"))
+                self.ui.post(lambda: self.ui._update_status("Análisis completado", "success"))
                 if PYGAME_LOADED and url_type in ["youtube", "spotify"] and preview_audio:
-                    self.ui.after(0, lambda: self.ui.player_frame.pack(fill="x", pady=(5, 0)))
+                    self.ui.post(lambda: self.ui.player_frame.pack(fill="x", pady=(5, 0)))
             except Exception as e:
-                self.ui.after(0, lambda error=str(e): self.ui._update_status(f"Error: {error}", "error"))
+                self.ui.post(lambda error=str(e): self.ui._update_status(f"Error: {error}", "error"))
             finally:
                 self._is_analyzing = False
-                self.ui.after(0, lambda: self.ui.url_frame.set_analyzing(False))
+                self.ui.post(lambda: self.ui.url_frame.set_analyzing(False))
 
         threading.Thread(target=analyze, daemon=True).start()
 
@@ -233,7 +255,7 @@ class DownloadController:
 
         def download():
             try:
-                self.ui.after(0, lambda: self.ui._update_status("📡 Conectando...", "info"))
+                self.ui.post(lambda: self.ui._update_status("📡 Conectando...", "info"))
                 url_type = detect_url_type(url)
 
                 actual_url = url
@@ -246,10 +268,14 @@ class DownloadController:
                 final_file = None
                 if url_type == "spotify":
                     if not search_query:
-                        self.ui.after(0, lambda: self.ui._update_status("Ingresa el nombre de la canción", "warning"))
+                        self.ui.post(lambda: self.ui._update_status("Ingresa el nombre de la canción", "warning"))
                         self._set_downloading(False)
                         return
-                    success, msg = self.spotify_downloader.download(url, output_path, format_type, quality, search_query)
+                    success, spotify_message = self.spotify_downloader.download(
+                        url, output_path, format_type, quality, search_query)
+                    if not success:
+                        self.ui.post(lambda m=spotify_message: self.ui._update_status(m, "error"))
+                        return
                     final_file = getattr(self.spotify_downloader, 'last_downloaded_file', None)
                 else:
                     download_as_playlist = False
@@ -269,17 +295,17 @@ class DownloadController:
                     final_file = getattr(self.video_downloader, 'last_downloaded_file', None)
 
                 # Reset trim range inside format_frame if finished
-                self.ui.after(0, lambda: self.ui.format_frame.trim_var.set(False))
-                self.ui.after(0, lambda: self.ui.format_frame._toggle_trim_inputs())
+                self.ui.post(lambda: self.ui.format_frame.trim_var.set(False))
+                self.ui.post(lambda: self.ui.format_frame._toggle_trim_inputs())
                 self._trim_range = None
 
                 if success:
                     if final_file and os.path.exists(final_file) and clipboard_enabled:
                         def on_clipboard_success():
-                            self.ui.after(0, lambda: self.ui._update_status("Descarga completada y copiada al portapapeles", "success"))
+                            self.ui.post(lambda: self.ui._update_status("Descarga completada y copiada al portapapeles", "success"))
 
                         def on_clipboard_error(err):
-                            self.ui.after(0, lambda: self.ui._update_status(f"Descarga completada (error portapapeles: {err})", "warning"))
+                            self.ui.post(lambda: self.ui._update_status(f"Descarga completada (error portapapeles: {err})", "warning"))
 
                         ClipboardManager.copy_file_to_clipboard_async(
                             file_path=final_file,
@@ -288,16 +314,19 @@ class DownloadController:
                             on_error=on_clipboard_error
                         )
                     else:
-                        self.ui.after(0, lambda: self.ui._update_status("Descarga completada exitosamente", "success"))
+                        self.ui.post(lambda: self.ui._update_status("Descarga completada exitosamente", "success"))
                 else:
                     if self._cancel_flag.is_set():
-                        self.ui.after(0, lambda: self.ui._update_status("Descarga cancelada", "warning"))
+                        self.ui.post(lambda: self.ui._update_status("Descarga cancelada", "warning"))
                     else:
-                        self.ui.after(0, lambda: self.ui._update_status("Error en la descarga", "error"))
+                        source = self.spotify_downloader if url_type == "spotify" else self.video_downloader
+                        reason = getattr(source, 'last_error', None) or "Error en la descarga"
+                        self.ui.post(lambda m=self._with_cookie_hint(reason, url_type):
+                                      self.ui._update_status(m, "error"))
             except yt_dlp.utils.DownloadCancelled:
-                self.ui.after(0, lambda: self.ui._update_status("Descarga cancelada", "warning"))
+                self.ui.post(lambda: self.ui._update_status("Descarga cancelada", "warning"))
             except Exception as e:
-                self.ui.after(0, lambda error=str(e): self.ui._update_status(f"Error: {error}", "error"))
+                self.ui.post(lambda error=str(e): self.ui._update_status(f"Error: {error}", "error"))
             finally:
                 self._set_downloading(False)
 
@@ -313,9 +342,8 @@ class DownloadController:
 
         def do_download():
             try:
-                cache_dir = os.path.join(os.getcwd(), ".audio_cache")
-                if not os.path.exists(cache_dir):
-                    os.makedirs(cache_dir)
+                cache_dir = str(CACHE_DIR / "audio")
+                os.makedirs(cache_dir, exist_ok=True)
 
                 url_hash = hashlib.md5(url.encode()).hexdigest()[:8]
                 out_file = os.path.join(cache_dir, f"pre_{url_hash}.mp3")
@@ -346,13 +374,14 @@ class DownloadController:
 
                 if actual_file:
                     self.preview_player.load_file(actual_file)
-                    self.ui.after(0, self.start_playback)
+                    self.ui.post(self.start_playback)
                 else:
-                    self.ui.after(0, lambda: self.ui._update_status("Error al cargar avance", "error"))
+                    self.ui.post(lambda: self.ui._update_status("Error al cargar avance", "error"))
             except Exception as e:
-                self.ui.after(0, lambda error=str(e): self.ui._update_status(f"Error preview: {error}", "error"))
+                detail = friendly_error(e, detect_url_type(url))
+                self.ui.post(lambda error=detail: self.ui._update_status(f"Vista previa: {error}", "error"))
             finally:
-                self.ui.after(0, lambda: play_btn.configure(state="normal", text="▶"))
+                self.ui.post(lambda: play_btn.configure(state="normal", text="▶"))
 
         threading.Thread(target=do_download, daemon=True).start()
 
